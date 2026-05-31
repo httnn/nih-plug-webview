@@ -1,14 +1,18 @@
 use baseview::{Event, Size, Window, WindowHandle, WindowOpenOptions, WindowScalePolicy};
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter};
+use rwh05::HasRawWindowHandle;
 use serde_json::Value;
 use std::{
     borrow::Cow,
+    num::{NonZero, NonZeroIsize},
+    ptr::NonNull,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
 };
 use wry::{
+    dpi::{LogicalPosition, LogicalSize},
     http::{Request, Response},
     WebContext, WebView, WebViewBuilder,
 };
@@ -119,11 +123,9 @@ pub struct WindowHandler {
 
 impl WindowHandler {
     pub fn resize(&self, window: &mut baseview::Window, width: u32, height: u32) {
-        self.webview.set_bounds(wry::Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
+        let _ = self.webview.set_bounds(wry::Rect {
+            position: LogicalPosition::new(0, 0).into(),
+            size: LogicalSize::new(width, height).into(),
         });
         self.width.store(width, Ordering::Relaxed);
         self.height.store(height, Ordering::Relaxed);
@@ -151,7 +153,7 @@ impl WindowHandler {
 impl baseview::WindowHandler for WindowHandler {
     fn on_frame(&mut self, window: &mut baseview::Window) {
         let setter = ParamSetter::new(&*self.context);
-        (self.event_loop_handler)(&self, setter, window);
+        (self.event_loop_handler)(self, setter, window);
     }
 
     fn on_event(&mut self, _window: &mut baseview::Window, event: Event) -> EventStatus {
@@ -211,22 +213,23 @@ impl Editor for WebViewEditor {
 
             let mut web_context = WebContext::new(Some(std::env::temp_dir()));
 
-            let mut webview_builder = WebViewBuilder::new_as_child(window)
+            let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_bounds(wry::Rect {
-                    x: 0,
-                    y: 0,
-                    width: width.load(Ordering::Relaxed) as u32,
-                    height: height.load(Ordering::Relaxed) as u32,
+                    position: LogicalPosition::new(0, 0).into(),
+                    size: LogicalSize::new(
+                        width.load(Ordering::Relaxed),
+                        height.load(Ordering::Relaxed),
+                    )
+                    .into(),
                 })
                 .with_accept_first_mouse(true)
                 .with_devtools(developer_mode)
-                .with_web_context(&mut web_context)
                 .with_initialization_script(include_str!("script.js"))
-                .with_ipc_handler(move |msg: String| {
-                    if let Ok(json_value) = serde_json::from_str(&msg) {
+                .with_ipc_handler(move |msg: Request<String>| {
+                    if let Ok(json_value) = serde_json::from_str(msg.body()) {
                         let _ = events_sender.send(json_value);
                     } else {
-                        panic!("Invalid JSON from web view: {}.", msg);
+                        panic!("Invalid JSON from web view: {}.", msg.body());
                     }
                 })
                 .with_background_color(background_color);
@@ -234,7 +237,7 @@ impl Editor for WebViewEditor {
             if let Some(custom_protocol) = custom_protocol.as_ref() {
                 let handler = custom_protocol.1.clone();
                 webview_builder = webview_builder
-                    .with_custom_protocol(custom_protocol.0.to_owned(), move |request| {
+                    .with_custom_protocol(custom_protocol.0.to_owned(), move |_, request| {
                         handler(&request).unwrap()
                     });
             }
@@ -243,8 +246,7 @@ impl Editor for WebViewEditor {
                 HTMLSource::String(html_str) => webview_builder.with_html(*html_str),
                 HTMLSource::URL(url) => webview_builder.with_url(*url),
             }
-            .unwrap()
-            .build();
+            .build_as_child(&BaswViewRwh06Wrapper(window));
 
             WindowHandler {
                 context,
@@ -257,7 +259,7 @@ impl Editor for WebViewEditor {
                 height,
             }
         });
-        return Box::new(Instance { window_handle });
+        Box::new(Instance { window_handle })
     }
 
     fn size(&self) -> (u32, u32) {
@@ -269,7 +271,7 @@ impl Editor for WebViewEditor {
 
     fn set_scale_factor(&self, _factor: f32) -> bool {
         // TODO: implement for Windows and Linux
-        return false;
+        false
     }
 
     fn param_values_changed(&self) {}
@@ -277,4 +279,44 @@ impl Editor for WebViewEditor {
     fn param_value_changed(&self, _id: &str, _normalized_value: f32) {}
 
     fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {}
+}
+
+struct BaswViewRwh06Wrapper<'a>(&'a Window<'a>);
+
+impl rwh06::HasWindowHandle for BaswViewRwh06Wrapper<'_> {
+    fn window_handle(&self) -> Result<rwh06::WindowHandle<'_>, rwh06::HandleError> {
+        let rwh06_handler = match self.0.raw_window_handle() {
+            rwh05::RawWindowHandle::Xcb(handler) => {
+                let window = NonZero::new(handler.window);
+                let handle = if let Some(window) = window {
+                    rwh06::XcbWindowHandle::new(window)
+                } else {
+                    return Err(rwh06::HandleError::Unavailable);
+                };
+                rwh06::RawWindowHandle::Xcb(handle)
+            }
+            rwh05::RawWindowHandle::AppKit(handler) => {
+                let ns_view = NonNull::new(handler.ns_view);
+                let handle = if let Some(ns_view) = ns_view {
+                    rwh06::AppKitWindowHandle::new(ns_view)
+                } else {
+                    return Err(rwh06::HandleError::Unavailable);
+                };
+                rwh06::RawWindowHandle::AppKit(handle)
+            }
+            rwh05::RawWindowHandle::Win32(handler) => {
+                let hwnd = NonZeroIsize::new(handler.hwnd as isize);
+                let handle = if let Some(hwnd) = hwnd {
+                    rwh06::Win32WindowHandle::new(hwnd)
+                } else {
+                    return Err(rwh06::HandleError::Unavailable);
+                };
+                rwh06::RawWindowHandle::Win32(handle)
+            }
+            _ => {
+                return Err(rwh06::HandleError::NotSupported);
+            }
+        };
+        Ok(unsafe { rwh06::WindowHandle::borrow_raw(rwh06_handler) })
+    }
 }
